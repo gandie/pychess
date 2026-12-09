@@ -11,6 +11,13 @@ setup(
     install_requires=[
         'chess',
     ],
+    extras_require={
+        'rl': [
+            'gymnasium>=0.29,<2',
+            'stable-baselines3>=2.3,<3',
+            'sb3-contrib>=2.3,<3',
+        ],
+    },
     scripts=[
         'bin/lbchess-pieces',
         'bin/lbchess-randomgame',

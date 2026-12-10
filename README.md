@@ -37,6 +37,11 @@ transitions. Policy optimization itself still runs on the selected
 `--device` (CPU by default). Start with 2-4 workers; excessive worker counts
 usually add process-communication overhead for this small environment.
 
+The rollout/update defaults are tuned for CPU throughput: 16 workers, 8
+PyTorch threads, 512-sample minibatches, and 4 PPO epochs. These can be
+adjusted with `--num-envs`, `--torch-threads`, `--batch-size`, and
+`--n-epochs`. The minibatch must divide `--n-steps × --num-envs`.
+
 Each invocation creates a timestamped run directory below the selected output
 root. Continue from the latest model for that mode, or select a specific saved
 model:
@@ -56,11 +61,88 @@ random-legal baseline. By default each receives 200 games; adjust this with
 `--eval-episodes`. Comparing all three is much more informative than treating a
 raw win count as an absolute measure of progress.
 
+## Curriculum sequence
+
+The network shape remains fixed across stages, so a model can be resumed as the
+position preset changes. A fresh unmasked legality experiment can follow:
+
+```powershell
+# 1. One simple opening family; reward valid actions directly.
+python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
+  --starting-preset opening --max-episode-steps 20 `
+  --legal-move-reward 0.1 --promotion-mode none --timesteps 500000
+
+# 2. Longer opening trajectories.
+python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
+  --resume latest --starting-preset opening --max-episode-steps 80 `
+  --legal-move-reward 0.05 --promotion-mode queen-only --timesteps 500000
+
+# 3. More varied middle-game boards.
+python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
+  --resume latest --starting-preset middlegame --max-episode-steps 120 `
+  --replay-preset opening --replay-probability 0.25 `
+  --legal-move-reward 0.02 --timesteps 500000
+
+# 4. Introduce endgames while replaying prior middle-game positions.
+python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
+  --resume latest --starting-preset endgame --max-episode-steps 120 `
+  --replay-preset middlegame --replay-probability 0.5 `
+  --legal-move-reward 0.02 --timesteps 500000
+
+# 5. Full games and the original legality reward.
+python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
+  --resume latest --starting-preset full --max-episode-steps 200 `
+  --legal-move-reward 0 --timesteps 1000000
+```
+
+`--starting-preset` selects a small reproducible set of positions with white to
+move. Metrics include mean and maximum longest-legal-action streaks, which
+measure consecutive legal play better than aggregate legality alone.
+`--promotion-mode` progressively permits no promotions, queen promotion only,
+or every legal promotion. The network's action head remains unchanged so saved
+models are compatible across stages.
+`--replay-preset` mixes earlier positions into a new stage. Abruptly replacing
+all opening/middlegame states with sparse endgames can cause catastrophic
+forgetting, especially for an unmasked 20,480-action policy. Evaluation remains
+on the new target preset only.
+
 Evaluate an existing model without further training:
 
 ```
 python -m pychess.learning.train --mode masked --resume latest --eval-only --eval-episodes 200
 ```
+
+## Reduced legality action space
+
+For a controlled comparison, `--action-mode from-to` replaces the 20,480-action
+promotion-aware head with 4,096 `from-square × to-square` actions. Pawn
+promotions are represented as queen promotions. `--streak-reward` adds an
+increasing bonus for each consecutive legal move and resets after an illegal
+attempt.
+
+A good fresh-model baseline is:
+
+```powershell
+python -m pychess.learning.train `
+  --mode unmasked `
+  --action-mode from-to `
+  --output-root models\from-to `
+  --starting-preset opening `
+  --max-episode-steps 80 `
+  --legal-move-reward 0.02 `
+  --streak-reward 0.01 `
+  --promotion-mode queen-only `
+  --timesteps 5000000 `
+  --num-envs 16 `
+  --torch-threads 8 `
+  --batch-size 512 `
+  --n-epochs 2 `
+  --eval-episodes 500
+```
+
+Action-mode checkpoints are intentionally incompatible with the legacy
+20,480-action checkpoints. Use a separate output root and do not omit
+`--action-mode from-to` when resuming.
 
 The `masked` mode uses `MaskablePPO`, which can only select legal moves. The
 `unmasked` mode uses ordinary `PPO` and exposes the full 20,480-action space;

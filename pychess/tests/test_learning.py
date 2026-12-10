@@ -8,6 +8,7 @@ import chess
 from pychess.learning.chess_env import (
     ACTION_COUNT,
     ChessLearningEnv,
+    FROM_TO_ACTION_COUNT,
     action_to_move,
     move_to_action,
 )
@@ -29,6 +30,44 @@ class TestChessLearningEnv(unittest.TestCase):
             promotion,
             action_to_move(move_to_action(promotion)),
         )
+
+    def test_from_to_action_space_has_queen_promotion(self):
+        env = ChessLearningEnv(
+            action_mode='from-to',
+            starting_fen='7k/P7/8/8/8/8/8/K7 w - - 0 1',
+        )
+        env.reset()
+        action = move_to_action(
+            chess.Move(chess.A7, chess.A8),
+            action_mode='from-to',
+        )
+
+        _, _, _, _, info = env.step(action)
+
+        self.assertEqual(FROM_TO_ACTION_COUNT, env.action_space.n)
+        self.assertTrue(info['legal_action'])
+        self.assertEqual(chess.QUEEN, env.board.piece_at(chess.A8).piece_type)
+
+    def test_streak_reward_increases_with_consecutive_legal_moves(self):
+        env = ChessLearningEnv(
+            mask_legal_moves=False,
+            action_mode='from-to',
+            legal_move_reward=0.05,
+            streak_reward=0.02,
+        )
+        env.reset(seed=7)
+        first = move_to_action(
+            chess.Move.from_uci('e2e4'),
+            action_mode='from-to',
+        )
+        _, first_reward, _, _, _ = env.step(first)
+        legal_move = next(iter(env.board.legal_moves))
+        second = move_to_action(legal_move, action_mode='from-to')
+        _, second_reward, _, _, info = env.step(second)
+
+        self.assertAlmostEqual(0.05, first_reward)
+        self.assertGreater(second_reward, 0.069)
+        self.assertEqual(2, info['current_legal_streak'])
 
     def test_reset_masks_exactly_the_starting_legal_moves(self):
         env = ChessLearningEnv()
@@ -69,6 +108,71 @@ class TestChessLearningEnv(unittest.TestCase):
         self.assertFalse(truncated)
         self.assertFalse(info['legal_action'])
         self.assertEqual(1, info['illegal_actions'])
+
+    def test_legal_move_reward_and_streak_are_reported(self):
+        env = ChessLearningEnv(
+            mask_legal_moves=False,
+            legal_move_reward=0.05,
+        )
+        env.reset(seed=7)
+
+        _, reward, _, _, info = env.step(
+            move_to_action(chess.Move.from_uci('e2e4'))
+        )
+
+        self.assertGreater(reward, 0.049)
+        self.assertEqual(1, info['current_legal_streak'])
+        self.assertEqual(1, info['longest_legal_streak'])
+
+        _, _, _, _, info = env.step(
+            move_to_action(chess.Move.from_uci('e2e5'))
+        )
+
+        self.assertEqual(0, info['current_legal_streak'])
+        self.assertEqual(1, info['longest_legal_streak'])
+
+    def test_curriculum_preset_is_reproducible(self):
+        first = ChessLearningEnv(starting_preset='opening')
+        second = ChessLearningEnv(starting_preset='opening')
+
+        first.reset(seed=19)
+        second.reset(seed=19)
+
+        self.assertEqual(first.board.fen(), second.board.fen())
+        self.assertTrue(first.board.turn == chess.WHITE)
+
+    def test_replay_preset_can_preserve_prior_curriculum_stage(self):
+        env = ChessLearningEnv(
+            starting_preset='endgame',
+            replay_preset='opening',
+            replay_probability=1.0,
+        )
+
+        env.reset(seed=19)
+
+        self.assertEqual(
+            env.board.piece_map(),
+            chess.Board(env.board.fen()).piece_map(),
+        )
+        self.assertGreater(len(env.board.pieces(chess.PAWN, chess.WHITE)), 0)
+        self.assertGreater(len(env.board.pieces(chess.PAWN, chess.WHITE)), 1)
+
+    def test_queen_only_promotion_rule_masks_underpromotions(self):
+        env = ChessLearningEnv(
+            mask_legal_moves=True,
+            promotion_mode='queen-only',
+            starting_fen='7k/P7/8/8/8/8/8/K7 w - - 0 1',
+        )
+        _, info = env.reset()
+
+        queen = move_to_action(
+            chess.Move(chess.A7, chess.A8, promotion=chess.QUEEN)
+        )
+        knight = move_to_action(
+            chess.Move(chess.A7, chess.A8, promotion=chess.KNIGHT)
+        )
+        self.assertTrue(info['action_masks'][queen])
+        self.assertFalse(info['action_masks'][knight])
 
     def test_step_limit_is_reported_as_truncation(self):
         env = ChessLearningEnv(

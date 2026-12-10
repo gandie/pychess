@@ -2,6 +2,7 @@ import argparse
 from datetime import datetime
 from functools import partial
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Union
@@ -30,12 +31,18 @@ class LearningMetricsCallback(BaseCallback):
         self.legal_actions = 0
         self.illegal_actions = 0
         self.agent_moves = 0
+        self.longest_legal_streak = 0
+        self.total_longest_legal_streaks = 0
         self.outcomes = {
             'win': 0,
             'loss': 0,
             'draw': 0,
             'truncated': 0,
         }
+        self.rollout_seconds = 0.0
+        self.update_seconds = 0.0
+        self._phase_started_at: Optional[float] = None
+        self._waiting_for_update = False
 
     def _on_step(self) -> bool:
         infos = self.locals.get('infos', ())
@@ -49,6 +56,12 @@ class LearningMetricsCallback(BaseCallback):
             if outcome is not None:
                 self.outcomes[outcome] += 1
                 self.agent_moves += info.get('agent_moves', 0)
+                streak = info.get('longest_legal_streak', 0)
+                self.total_longest_legal_streaks += streak
+                self.longest_legal_streak = max(
+                    self.longest_legal_streak,
+                    streak,
+                )
                 if self.games_played % self.log_interval == 0:
                     self._print_progress()
         return True
@@ -81,6 +94,25 @@ class LearningMetricsCallback(BaseCallback):
             flush=True,
         )
 
+    def _on_rollout_start(self) -> None:
+        now = time.monotonic()
+        if self._waiting_for_update and self._phase_started_at is not None:
+            self.update_seconds += now - self._phase_started_at
+        self._phase_started_at = now
+        self._waiting_for_update = False
+
+    def _on_rollout_end(self) -> None:
+        now = time.monotonic()
+        if self._phase_started_at is not None:
+            self.rollout_seconds += now - self._phase_started_at
+        self._phase_started_at = now
+        self._waiting_for_update = True
+
+    def _on_training_end(self) -> None:
+        if self._waiting_for_update and self._phase_started_at is not None:
+            self.update_seconds += time.monotonic() - self._phase_started_at
+            self._waiting_for_update = False
+
     def summary(self) -> Dict[str, Any]:
         rate = self.legal_actions / self.attempts if self.attempts else 0.0
         games = self.games_played
@@ -91,12 +123,18 @@ class LearningMetricsCallback(BaseCallback):
             'legal_action_rate': rate,
             'games_played': games,
             'mean_agent_moves': self.agent_moves / games if games else 0.0,
+            'mean_longest_legal_streak': (
+                self.total_longest_legal_streaks / games if games else 0.0
+            ),
+            'longest_legal_streak': self.longest_legal_streak,
             'win_rate': self.outcomes['win'] / games if games else 0.0,
             'loss_rate': self.outcomes['loss'] / games if games else 0.0,
             'draw_rate': self.outcomes['draw'] / games if games else 0.0,
             'truncation_rate': (
                 self.outcomes['truncated'] / games if games else 0.0
             ),
+            'rollout_seconds': self.rollout_seconds,
+            'update_seconds': self.update_seconds,
             'episodes': self.outcomes,
         }
 
@@ -105,12 +143,26 @@ def create_training_environment(
     mask_legal_moves: bool,
     max_steps: int,
     reward_mode: str,
+    legal_move_reward: float,
+    streak_reward: float,
+    action_mode: str,
+    promotion_mode: str,
+    starting_preset: str,
+    replay_preset: Optional[str],
+    replay_probability: float,
 ) -> Monitor:
     return Monitor(
         ChessLearningEnv(
             mask_legal_moves=mask_legal_moves,
             max_steps=max_steps,
             reward_mode=reward_mode,
+            legal_move_reward=legal_move_reward,
+            streak_reward=streak_reward,
+            action_mode=action_mode,
+            promotion_mode=promotion_mode,
+            starting_preset=starting_preset,
+            replay_preset=replay_preset,
+            replay_probability=replay_probability,
         )
     )
 
@@ -120,6 +172,13 @@ def create_vector_environment(
     mask_legal_moves: bool,
     max_steps: int,
     reward_mode: str,
+    legal_move_reward: float,
+    streak_reward: float,
+    action_mode: str,
+    promotion_mode: str,
+    starting_preset: str,
+    replay_preset: Optional[str],
+    replay_probability: float,
 ) -> Union[DummyVecEnv, SubprocVecEnv]:
     if num_envs < 1:
         raise ValueError('num_envs must be at least 1')
@@ -129,6 +188,13 @@ def create_vector_environment(
         mask_legal_moves,
         max_steps,
         reward_mode,
+        legal_move_reward,
+        streak_reward,
+        action_mode,
+        promotion_mode,
+        starting_preset,
+        replay_preset,
+        replay_probability,
     )
     factories = [factory for _ in range(num_envs)]
     if num_envs == 1:
@@ -145,11 +211,21 @@ def evaluate(
     reward_mode: str,
     deterministic: bool = True,
     random_legal: bool = False,
+    legal_move_reward: float = 0.0,
+    streak_reward: float = 0.0,
+    action_mode: str = 'full',
+    promotion_mode: str = 'all',
+    starting_preset: str = 'full',
 ) -> Dict[str, Any]:
     env = ChessLearningEnv(
         mask_legal_moves=mode == 'masked',
         max_steps=max_steps,
         reward_mode=reward_mode,
+        legal_move_reward=legal_move_reward,
+        streak_reward=streak_reward,
+        action_mode=action_mode,
+        promotion_mode=promotion_mode,
+        starting_preset=starting_preset,
     )
     outcomes = {
         'win': 0,
@@ -160,6 +236,8 @@ def evaluate(
     attempts = 0
     legal_actions = 0
     reward_total = 0.0
+    longest_streak_total = 0
+    longest_streak = 0
 
     for episode in range(episodes):
         agent_random = np.random.default_rng(seed + episode)
@@ -189,6 +267,9 @@ def evaluate(
             reward_total += reward
             finished = terminated or truncated
         outcomes[info['episode_outcome']] += 1
+        streak = info['longest_legal_streak']
+        longest_streak_total += streak
+        longest_streak = max(longest_streak, streak)
 
     return {
         'episodes': outcomes,
@@ -199,6 +280,10 @@ def evaluate(
             legal_actions / attempts if attempts else 0.0
         ),
         'mean_reward': reward_total / episodes if episodes else 0.0,
+        'mean_longest_legal_streak': (
+            longest_streak_total / episodes if episodes else 0.0
+        ),
+        'longest_legal_streak': longest_streak,
     }
 
 
@@ -209,6 +294,11 @@ def evaluate_suite(
     episodes: int,
     max_steps: int,
     reward_mode: str,
+    legal_move_reward: float,
+    streak_reward: float,
+    action_mode: str,
+    promotion_mode: str,
+    starting_preset: str,
 ) -> Dict[str, Any]:
     evaluation = {
         'seed': seed,
@@ -221,6 +311,11 @@ def evaluate_suite(
             max_steps,
             reward_mode,
             deterministic=True,
+            legal_move_reward=legal_move_reward,
+            streak_reward=streak_reward,
+            action_mode=action_mode,
+            promotion_mode=promotion_mode,
+            starting_preset=starting_preset,
         ),
         'stochastic': evaluate(
             model,
@@ -230,6 +325,11 @@ def evaluate_suite(
             max_steps,
             reward_mode,
             deterministic=False,
+            legal_move_reward=legal_move_reward,
+            streak_reward=streak_reward,
+            action_mode=action_mode,
+            promotion_mode=promotion_mode,
+            starting_preset=starting_preset,
         ),
         'random_legal': evaluate(
             model,
@@ -239,6 +339,11 @@ def evaluate_suite(
             max_steps,
             reward_mode,
             random_legal=True,
+            legal_move_reward=legal_move_reward,
+            streak_reward=streak_reward,
+            action_mode=action_mode,
+            promotion_mode=promotion_mode,
+            starting_preset=starting_preset,
         ),
     }
     baseline_wins = evaluation['random_legal']['episodes']['win']
@@ -272,20 +377,63 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--timesteps', type=int, default=10000)
     parser.add_argument('--n-steps', type=int, default=256)
+    parser.add_argument('--batch-size', type=int, default=512)
+    parser.add_argument('--n-epochs', type=int, default=4)
     parser.add_argument(
         '--num-envs',
         type=int,
-        default=1,
+        default=min(16, os.cpu_count() or 1),
         help='Number of chess environments collecting rollouts in parallel',
     )
     parser.add_argument(
         '--torch-threads',
         type=int,
-        default=1,
+        default=min(8, os.cpu_count() or 1),
         help='CPU threads used by PyTorch for policy optimization',
     )
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--max-episode-steps', type=int, default=200)
+    parser.add_argument(
+        '--starting-preset',
+        choices=('full', 'opening', 'middlegame', 'endgame'),
+        default='full',
+        help='Initial-position curriculum preset',
+    )
+    parser.add_argument(
+        '--legal-move-reward',
+        type=float,
+        default=0.0,
+        help='Additional reward for each legal agent move',
+    )
+    parser.add_argument(
+        '--replay-preset',
+        choices=('opening', 'middlegame', 'endgame'),
+        help='Earlier position preset retained in each new curriculum stage',
+    )
+    parser.add_argument(
+        '--streak-reward',
+        type=float,
+        default=0.0,
+        help='Per-step increasing bonus for consecutive legal moves',
+    )
+    parser.add_argument(
+        '--action-mode',
+        choices=('full', 'from-to'),
+        default='full',
+        help='Action head: full 20,480 actions or queen-promoted 4,096 actions',
+    )
+    parser.add_argument(
+        '--replay-probability',
+        type=float,
+        default=0.0,
+        help='Fraction of training episodes drawn from --replay-preset',
+    )
+    parser.add_argument(
+        '--promotion-mode',
+        choices=('all', 'queen-only', 'none'),
+        default='all',
+        help='Promotion complexity allowed in the curriculum stage',
+    )
     parser.add_argument(
         '--eval-episodes',
         type=int,
@@ -370,6 +518,47 @@ def write_latest(run_directory: Path, model_path: Path) -> None:
     )
 
 
+def configure_training_updates(model: Any, args: argparse.Namespace) -> None:
+    if args.batch_size < 2:
+        raise ValueError('batch_size must be at least 2')
+    if args.n_epochs < 1:
+        raise ValueError('n_epochs must be positive')
+    if args.n_steps < 1:
+        raise ValueError('n_steps must be positive')
+
+    buffer_size = model.env.num_envs * args.n_steps
+    if buffer_size < args.batch_size:
+        raise ValueError(
+            'batch_size ({}) must not exceed rollout buffer size ({})'
+            .format(args.batch_size, buffer_size)
+        )
+    if buffer_size % args.batch_size != 0:
+        raise ValueError(
+            'batch_size ({}) must divide rollout buffer size ({})'
+            .format(args.batch_size, buffer_size)
+        )
+
+    needs_new_buffer = (
+        model.n_steps != args.n_steps
+        or model.n_envs != model.env.num_envs
+    )
+    model.n_steps = args.n_steps
+    model.batch_size = args.batch_size
+    model.n_epochs = args.n_epochs
+    if needs_new_buffer:
+        model.rollout_buffer = model.rollout_buffer_class(
+            args.n_steps,
+            model.observation_space,
+            model.action_space,
+            model.device,
+            gamma=model.gamma,
+            gae_lambda=model.gae_lambda,
+            n_envs=model.env.num_envs,
+            **model.rollout_buffer_kwargs,
+        )
+        model.n_envs = model.env.num_envs
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.eval_only and not args.resume:
@@ -377,11 +566,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.torch_threads < 1:
         raise ValueError('torch_threads must be at least 1')
     torch.set_num_threads(args.torch_threads)
+    effective_num_envs = 1 if args.eval_only else args.num_envs
     environment = create_vector_environment(
-        num_envs=args.num_envs,
+        num_envs=effective_num_envs,
         mask_legal_moves=args.mode == 'masked',
         max_steps=args.max_episode_steps,
         reward_mode=args.reward_mode,
+        legal_move_reward=args.legal_move_reward,
+        streak_reward=args.streak_reward,
+        action_mode=args.action_mode,
+        promotion_mode=args.promotion_mode,
+        starting_preset=args.starting_preset,
+        replay_preset=args.replay_preset,
+        replay_probability=args.replay_probability,
     )
     algorithm = MaskablePPO if args.mode == 'masked' else PPO
     resumed_from: Optional[Union[str, Path]] = None
@@ -391,19 +588,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.output_root,
             args.mode,
         )
-        model = algorithm.load(resumed_model, env=environment)
+        model = algorithm.load(resumed_model, env=None, device=args.device)
+        expected_actions = environment.action_space.n
+        if model.action_space.n != expected_actions:
+            environment.close()
+            raise ValueError(
+                'model has {} actions but --action-mode {} needs {}; '
+                'use a fresh output root or matching action mode'.format(
+                    model.action_space.n,
+                    args.action_mode,
+                    expected_actions,
+                )
+            )
+        model.set_env(environment)
         resumed_from = resumed_model
     else:
         model = algorithm(
             'MlpPolicy',
             environment,
             n_steps=args.n_steps,
-            batch_size=64,
+            batch_size=args.batch_size,
             seed=args.seed,
             device=args.device,
             policy_kwargs={'net_arch': [64, 64]},
             verbose=1,
         )
+
+    if not args.eval_only:
+        configure_training_updates(model, args)
 
     callback = LearningMetricsCallback(args.rollout_log_interval)
     if not args.eval_only:
@@ -423,14 +635,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         episodes=args.eval_episodes,
         max_steps=args.max_episode_steps,
         reward_mode=args.reward_mode,
+        legal_move_reward=args.legal_move_reward,
+        streak_reward=args.streak_reward,
+        action_mode=args.action_mode,
+        promotion_mode=args.promotion_mode,
+        starting_preset=args.starting_preset,
     )
     summary = {
         'algorithm': algorithm.__name__,
         'mode': args.mode,
         'reward_mode': args.reward_mode,
+        'starting_preset': args.starting_preset,
+        'legal_move_reward': args.legal_move_reward,
+        'streak_reward': args.streak_reward,
+        'action_mode': args.action_mode,
+        'promotion_mode': args.promotion_mode,
         'timesteps': 0 if args.eval_only else args.timesteps,
-        'num_envs': args.num_envs,
-        'rollout_steps_per_update': args.n_steps * args.num_envs,
+        'num_envs': effective_num_envs,
+        'rollout_steps_per_update': (
+            0 if args.eval_only else args.n_steps * effective_num_envs
+        ),
+        'batch_size': args.batch_size,
+        'n_epochs': args.n_epochs,
         'torch_threads': args.torch_threads,
         'device': args.device,
         'seed': args.seed,

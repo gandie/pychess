@@ -17,6 +17,7 @@ PROMOTION_TO_INDEX = {
     promotion: index for index, promotion in enumerate(PROMOTIONS)
 }
 ACTION_COUNT = 64 * 64 * len(PROMOTIONS)
+FROM_TO_ACTION_COUNT = 64 * 64
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -27,9 +28,32 @@ PIECE_VALUES = {
     chess.KING: 0,
 }
 
+CURRICULUM_FENS = {
+    'opening': (
+        chess.STARTING_FEN,
+        'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 2 2',
+        'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 1 2',
+    ),
+    'middlegame': (
+        'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/'
+        'R1BQ1RK1 w - - 6 7',
+        'r2q1rk1/ppp1bppp/2npbn2/4p3/2P1P3/2N2N2/PP1Q1PPP/'
+        '2KR1B1R w - - 8 9',
+    ),
+    'endgame': (
+        '8/8/8/3k4/8/3K4/5P2/8 w - - 0 1',
+        '8/8/5k2/8/3P4/8/5K2/6R1 w - - 0 1',
+        '8/6pp/5k2/8/4P3/5K2/6PP/8 w - - 0 1',
+    ),
+}
 
-def move_to_action(move: chess.Move) -> int:
+
+def move_to_action(move: chess.Move, action_mode: str = 'full') -> int:
     """Encode a python-chess move in the environment's fixed action space."""
+    if action_mode == 'from-to':
+        return move.from_square * 64 + move.to_square
+    if action_mode != 'full':
+        raise ValueError('unknown action_mode: ' + action_mode)
     promotion_index = PROMOTION_TO_INDEX[move.promotion]
     return (
         (move.from_square * 64 + move.to_square) * len(PROMOTIONS)
@@ -37,12 +61,21 @@ def move_to_action(move: chess.Move) -> int:
     )
 
 
-def action_to_move(action: int) -> chess.Move:
+def action_to_move(action: int, action_mode: str = 'full') -> chess.Move:
     """Decode an environment action into a python-chess move."""
-    if not 0 <= action < ACTION_COUNT:
+    action_count = (
+        FROM_TO_ACTION_COUNT if action_mode == 'from-to' else ACTION_COUNT
+    )
+    if action_mode not in ('full', 'from-to'):
+        raise ValueError('unknown action_mode: ' + action_mode)
+    if not 0 <= action < action_count:
         raise ValueError(
-            'action must be between 0 and {}'.format(ACTION_COUNT - 1)
+            'action must be between 0 and {}'.format(action_count - 1)
         )
+
+    if action_mode == 'from-to':
+        from_square, to_square = divmod(action, 64)
+        return chess.Move(from_square, to_square)
 
     move_index, promotion_index = divmod(action, len(PROMOTIONS))
     from_square, to_square = divmod(move_index, 64)
@@ -64,7 +97,14 @@ class ChessLearningEnv(gym.Env):
         max_steps: int = 200,
         reward_mode: str = 'outcome',
         illegal_move_penalty: float = -0.1,
+        legal_move_reward: float = 0.0,
+        streak_reward: float = 0.0,
+        action_mode: str = 'full',
+        promotion_mode: str = 'all',
         starting_fen: Optional[str] = None,
+        starting_preset: str = 'full',
+        replay_preset: Optional[str] = None,
+        replay_probability: float = 0.0,
         render_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
@@ -72,15 +112,32 @@ class ChessLearningEnv(gym.Env):
             raise ValueError('max_steps must be positive')
         if reward_mode not in ('outcome', 'material'):
             raise ValueError('reward_mode must be outcome or material')
+        if starting_preset not in ('full',) + tuple(CURRICULUM_FENS):
+            raise ValueError('unknown starting_preset: ' + starting_preset)
+        if replay_preset is not None and replay_preset not in CURRICULUM_FENS:
+            raise ValueError('unknown replay_preset: ' + replay_preset)
+        if not 0.0 <= replay_probability <= 1.0:
+            raise ValueError('replay_probability must be between 0 and 1')
+        if promotion_mode not in ('all', 'queen-only', 'none'):
+            raise ValueError('unknown promotion_mode: ' + promotion_mode)
+        if action_mode not in ('full', 'from-to'):
+            raise ValueError('unknown action_mode: ' + action_mode)
 
         self.mask_legal_moves = mask_legal_moves
         self.max_steps = max_steps
         self.reward_mode = reward_mode
         self.illegal_move_penalty = illegal_move_penalty
+        self.legal_move_reward = legal_move_reward
+        self.streak_reward = streak_reward
+        self.action_mode = action_mode
+        self.promotion_mode = promotion_mode
         self.starting_fen = starting_fen
+        self.starting_preset = starting_preset
+        self.replay_preset = replay_preset
+        self.replay_probability = replay_probability
         self.render_mode = render_mode
 
-        self.action_space = spaces.Discrete(ACTION_COUNT)
+        self.action_space = spaces.Discrete(self.action_count)
         self.observation_space = spaces.Box(
             low=0.0,
             high=1.0,
@@ -91,7 +148,16 @@ class ChessLearningEnv(gym.Env):
         self.steps = 0
         self.agent_moves = 0
         self.illegal_actions = 0
+        self.current_legal_streak = 0
+        self.longest_legal_streak = 0
         self._previous_material = 0
+        self._action_mask = np.zeros(self.action_count, dtype=np.bool_)
+
+    @property
+    def action_count(self) -> int:
+        if self.action_mode == 'from-to':
+            return FROM_TO_ACTION_COUNT
+        return ACTION_COUNT
 
     def reset(
         self,
@@ -101,6 +167,16 @@ class ChessLearningEnv(gym.Env):
         super().reset(seed=seed)
         options = options or {}
         fen = options.get('fen', self.starting_fen)
+        preset = self.starting_preset
+        if (
+            fen is None
+            and self.replay_preset is not None
+            and self.np_random.random() < self.replay_probability
+        ):
+            preset = self.replay_preset
+        if fen is None and preset != 'full':
+            positions = CURRICULUM_FENS[preset]
+            fen = positions[int(self.np_random.integers(len(positions)))]
         self.board = chess.Board(fen=fen) if fen else chess.Board()
         if self.board.turn != chess.WHITE:
             raise ValueError('the learning agent must start as white')
@@ -110,6 +186,8 @@ class ChessLearningEnv(gym.Env):
         self.steps = 0
         self.agent_moves = 0
         self.illegal_actions = 0
+        self.current_legal_streak = 0
+        self.longest_legal_streak = 0
         self._previous_material = self._material_balance()
         info = {
             'action_masks': self.action_masks(),
@@ -122,14 +200,31 @@ class ChessLearningEnv(gym.Env):
         action: int,
     ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self.steps += 1
-        move = action_to_move(int(action))
-        legal = move in self.board.legal_moves
+        move = action_to_move(int(action), self.action_mode)
+        if self.action_mode == 'from-to':
+            piece = self.board.piece_at(move.from_square)
+            promotion_rank = 7 if self.board.turn == chess.WHITE else 0
+            if (
+                piece is not None
+                and piece.piece_type == chess.PAWN
+                and chess.square_rank(move.to_square) == promotion_rank
+            ):
+                move = chess.Move(
+                    move.from_square,
+                    move.to_square,
+                    promotion=chess.QUEEN,
+                )
+        legal = (
+            move in self.board.legal_moves
+            and self._promotion_allowed(move)
+        )
         reward = 0.0
         terminated = False
         truncated = False
 
         if not legal:
             self.illegal_actions += 1
+            self.current_legal_streak = 0
             if self.mask_legal_moves:
                 raise RuntimeError(
                     'a masked policy attempted an illegal chess move'
@@ -139,6 +234,11 @@ class ChessLearningEnv(gym.Env):
         else:
             self.board.push(move)
             self.agent_moves += 1
+            self.current_legal_streak += 1
+            self.longest_legal_streak = max(
+                self.longest_legal_streak,
+                self.current_legal_streak,
+            )
 
             if self.board.is_game_over():
                 terminated = True
@@ -146,7 +246,12 @@ class ChessLearningEnv(gym.Env):
                 self._push_random_opponent_move()
                 terminated = self.board.is_game_over()
 
-            reward = self._step_reward(terminated)
+            reward = (
+                self._step_reward(terminated)
+                + self.legal_move_reward
+                + self.streak_reward
+                * (self.current_legal_streak - 1)
+            )
             truncated = not terminated and self.steps >= self.max_steps
 
         info = self._step_info(legal, terminated, truncated)
@@ -159,10 +264,22 @@ class ChessLearningEnv(gym.Env):
         )
 
     def action_masks(self) -> np.ndarray:
-        mask = np.zeros(ACTION_COUNT, dtype=np.bool_)
+        self._action_mask.fill(False)
         for move in self.board.legal_moves:
-            mask[move_to_action(move)] = True
-        return mask
+            if self._promotion_allowed(move):
+                self._action_mask[
+                    move_to_action(move, self.action_mode)
+                ] = True
+        return self._action_mask
+
+    def _promotion_allowed(self, move: chess.Move) -> bool:
+        if self.action_mode == 'from-to':
+            return move.promotion is None or move.promotion == chess.QUEEN
+        if move.promotion is None or self.promotion_mode == 'all':
+            return True
+        if self.promotion_mode == 'queen-only':
+            return move.promotion == chess.QUEEN
+        return False
 
     def render(self) -> Optional[str]:
         position = str(self.board)
@@ -232,10 +349,11 @@ class ChessLearningEnv(gym.Env):
         truncated: bool,
     ) -> Dict[str, Any]:
         info = {
-            'action_masks': self.action_masks(),
             'legal_action': legal,
             'illegal_actions': self.illegal_actions,
             'agent_moves': self.agent_moves,
+            'current_legal_streak': self.current_legal_streak,
+            'longest_legal_streak': self.longest_legal_streak,
             'ply_count': len(self.board.move_stack),
             'material_balance': self._material_balance(),
         }

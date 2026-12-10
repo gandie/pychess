@@ -4,6 +4,18 @@ Some chess experiments using the python chess library.
 
 Written for absolutely no reason but boredom.
 
+## Playtest a trained model
+
+```
+python -m pychess.learning.play --model models\masked-from-to\masked\latest.json
+```
+
+Enter moves as SAN (`Nf3`) or UCI (`g1f3`). Enter `moves` to list legal moves
+or `quit` to stop. The board is printed as UTF-8 chess symbols after each move.
+The model plays White and the human plays Black by default; add
+`--human-side white` to switch sides. Add `--stochastic` to sample from the
+model policy.
+
 # Contents
 
 - lbchess-pieces : Try to place N pieces of a given Symbol on the board which do not attack each other. Used to solve the eight queens problem using backtracking

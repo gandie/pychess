@@ -21,6 +21,7 @@ setup(
     scripts=[
         'bin/lbchess-pieces',
         'bin/lbchess-randomgame',
+        'bin/lbchess-play',
     ],
     # package_data={'exampleproject': ['data/schema.json']}
 )

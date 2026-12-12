@@ -16,6 +16,10 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from sb3_contrib import MaskablePPO
 
 from pychess.learning.chess_env import ChessLearningEnv
+from pychess.learning.architecture import (
+    ChessBoardExtractor,
+    policy_kwargs,
+)
 
 
 class LearningMetricsCallback(BaseCallback):
@@ -39,6 +43,19 @@ class LearningMetricsCallback(BaseCallback):
             'draw': 0,
             'truncated': 0,
         }
+        self.color_games = {
+            'white': 0,
+            'black': 0,
+        }
+        self.color_outcomes = {
+            color: {
+                'win': 0,
+                'loss': 0,
+                'draw': 0,
+                'truncated': 0,
+            }
+            for color in ('white', 'black')
+        }
         self.rollout_seconds = 0.0
         self.update_seconds = 0.0
         self._phase_started_at: Optional[float] = None
@@ -55,6 +72,9 @@ class LearningMetricsCallback(BaseCallback):
             outcome = info.get('episode_outcome')
             if outcome is not None:
                 self.outcomes[outcome] += 1
+                agent_color = info['agent_color']
+                self.color_games[agent_color] += 1
+                self.color_outcomes[agent_color][outcome] += 1
                 self.agent_moves += info.get('agent_moves', 0)
                 streak = info.get('longest_legal_streak', 0)
                 self.total_longest_legal_streaks += streak
@@ -77,6 +97,7 @@ class LearningMetricsCallback(BaseCallback):
             (
                 '[rollout] steps={steps} games={games} '
                 'W={wins} L={losses} D={draws} T={truncated} '
+                'white={white_games} black={black_games} '
                 'win_rate={win_rate:.1%} legal={legal_rate:.2%} '
                 'moves/game={moves:.1f} steps/s={throughput:.0f}'
             ).format(
@@ -86,6 +107,8 @@ class LearningMetricsCallback(BaseCallback):
                 losses=self.outcomes['loss'],
                 draws=self.outcomes['draw'],
                 truncated=self.outcomes['truncated'],
+                white_games=self.color_games['white'],
+                black_games=self.color_games['black'],
                 win_rate=self.outcomes['win'] / games,
                 legal_rate=self.legal_actions / self.attempts,
                 moves=self.agent_moves / games,
@@ -136,6 +159,8 @@ class LearningMetricsCallback(BaseCallback):
             'rollout_seconds': self.rollout_seconds,
             'update_seconds': self.update_seconds,
             'episodes': self.outcomes,
+            'games_by_agent_color': self.color_games,
+            'outcomes_by_agent_color': self.color_outcomes,
         }
 
 
@@ -150,6 +175,17 @@ def create_training_environment(
     starting_preset: str,
     replay_preset: Optional[str],
     replay_probability: float,
+    opponent_policy: str,
+    opponent_model_path: Optional[str],
+    opponent_deterministic: bool,
+    stockfish_path: Optional[str],
+    stockfish_skill_level: int,
+    stockfish_time_ms: int,
+    stockfish_depth: int,
+    stockfish_nodes: int,
+    stockfish_threads: int,
+    stockfish_hash_mb: int,
+    agent_color: str,
 ) -> Monitor:
     return Monitor(
         ChessLearningEnv(
@@ -163,6 +199,17 @@ def create_training_environment(
             starting_preset=starting_preset,
             replay_preset=replay_preset,
             replay_probability=replay_probability,
+            opponent_policy=opponent_policy,
+            opponent_model_path=opponent_model_path,
+            opponent_deterministic=opponent_deterministic,
+            stockfish_path=stockfish_path,
+            stockfish_skill_level=stockfish_skill_level,
+            stockfish_time_ms=stockfish_time_ms,
+            stockfish_depth=stockfish_depth,
+            stockfish_nodes=stockfish_nodes,
+            stockfish_threads=stockfish_threads,
+            stockfish_hash_mb=stockfish_hash_mb,
+            agent_color=agent_color,
         )
     )
 
@@ -179,6 +226,17 @@ def create_vector_environment(
     starting_preset: str,
     replay_preset: Optional[str],
     replay_probability: float,
+    opponent_policy: str,
+    opponent_model_path: Optional[str],
+    opponent_deterministic: bool,
+    stockfish_path: Optional[str],
+    stockfish_skill_level: int,
+    stockfish_time_ms: int,
+    stockfish_depth: int,
+    stockfish_nodes: int,
+    stockfish_threads: int,
+    stockfish_hash_mb: int,
+    agent_color: str,
 ) -> Union[DummyVecEnv, SubprocVecEnv]:
     if num_envs < 1:
         raise ValueError('num_envs must be at least 1')
@@ -195,6 +253,17 @@ def create_vector_environment(
         starting_preset,
         replay_preset,
         replay_probability,
+        opponent_policy,
+        opponent_model_path,
+        opponent_deterministic,
+        stockfish_path,
+        stockfish_skill_level,
+        stockfish_time_ms,
+        stockfish_depth,
+        stockfish_nodes,
+        stockfish_threads,
+        stockfish_hash_mb,
+        agent_color,
     )
     factories = [factory for _ in range(num_envs)]
     if num_envs == 1:
@@ -216,6 +285,17 @@ def evaluate(
     action_mode: str = 'full',
     promotion_mode: str = 'all',
     starting_preset: str = 'full',
+    opponent_policy: str = 'random',
+    opponent_model_path: Optional[str] = None,
+    opponent_deterministic: bool = True,
+    stockfish_path: Optional[str] = None,
+    stockfish_skill_level: int = 5,
+    stockfish_time_ms: int = 25,
+    stockfish_depth: int = 0,
+    stockfish_nodes: int = 0,
+    stockfish_threads: int = 1,
+    stockfish_hash_mb: int = 64,
+    agent_color: str = 'white',
 ) -> Dict[str, Any]:
     env = ChessLearningEnv(
         mask_legal_moves=mode == 'masked',
@@ -226,6 +306,17 @@ def evaluate(
         action_mode=action_mode,
         promotion_mode=promotion_mode,
         starting_preset=starting_preset,
+        opponent_policy=opponent_policy,
+        opponent_model_path=opponent_model_path,
+        opponent_deterministic=opponent_deterministic,
+        stockfish_path=stockfish_path,
+        stockfish_skill_level=stockfish_skill_level,
+        stockfish_time_ms=stockfish_time_ms,
+        stockfish_depth=stockfish_depth,
+        stockfish_nodes=stockfish_nodes,
+        stockfish_threads=stockfish_threads,
+        stockfish_hash_mb=stockfish_hash_mb,
+        agent_color=agent_color,
     )
     outcomes = {
         'win': 0,
@@ -238,6 +329,16 @@ def evaluate(
     reward_total = 0.0
     longest_streak_total = 0
     longest_streak = 0
+    color_games = {'white': 0, 'black': 0}
+    color_outcomes = {
+        color: {
+            'win': 0,
+            'loss': 0,
+            'draw': 0,
+            'truncated': 0,
+        }
+        for color in ('white', 'black')
+    }
 
     for episode in range(episodes):
         agent_random = np.random.default_rng(seed + episode)
@@ -267,11 +368,14 @@ def evaluate(
             reward_total += reward
             finished = terminated or truncated
         outcomes[info['episode_outcome']] += 1
+        agent_color = info['agent_color']
+        color_games[agent_color] += 1
+        color_outcomes[agent_color][info['episode_outcome']] += 1
         streak = info['longest_legal_streak']
         longest_streak_total += streak
         longest_streak = max(longest_streak, streak)
 
-    return {
+    result = {
         'episodes': outcomes,
         'attempts': attempts,
         'legal_actions': legal_actions,
@@ -284,7 +388,11 @@ def evaluate(
             longest_streak_total / episodes if episodes else 0.0
         ),
         'longest_legal_streak': longest_streak,
+        'games_by_agent_color': color_games,
+        'outcomes_by_agent_color': color_outcomes,
     }
+    env.close()
+    return result
 
 
 def evaluate_suite(
@@ -299,6 +407,17 @@ def evaluate_suite(
     action_mode: str,
     promotion_mode: str,
     starting_preset: str,
+    opponent_policy: str,
+    opponent_model_path: Optional[str],
+    opponent_deterministic: bool,
+    stockfish_path: Optional[str],
+    stockfish_skill_level: int,
+    stockfish_time_ms: int,
+    stockfish_depth: int,
+    stockfish_nodes: int,
+    stockfish_threads: int,
+    stockfish_hash_mb: int,
+    agent_color: str,
 ) -> Dict[str, Any]:
     evaluation = {
         'seed': seed,
@@ -316,6 +435,17 @@ def evaluate_suite(
             action_mode=action_mode,
             promotion_mode=promotion_mode,
             starting_preset=starting_preset,
+            opponent_policy=opponent_policy,
+            opponent_model_path=opponent_model_path,
+            opponent_deterministic=opponent_deterministic,
+            stockfish_path=stockfish_path,
+            stockfish_skill_level=stockfish_skill_level,
+            stockfish_time_ms=stockfish_time_ms,
+            stockfish_depth=stockfish_depth,
+            stockfish_nodes=stockfish_nodes,
+            stockfish_threads=stockfish_threads,
+            stockfish_hash_mb=stockfish_hash_mb,
+            agent_color=agent_color,
         ),
         'stochastic': evaluate(
             model,
@@ -330,6 +460,17 @@ def evaluate_suite(
             action_mode=action_mode,
             promotion_mode=promotion_mode,
             starting_preset=starting_preset,
+            opponent_policy=opponent_policy,
+            opponent_model_path=opponent_model_path,
+            opponent_deterministic=opponent_deterministic,
+            stockfish_path=stockfish_path,
+            stockfish_skill_level=stockfish_skill_level,
+            stockfish_time_ms=stockfish_time_ms,
+            stockfish_depth=stockfish_depth,
+            stockfish_nodes=stockfish_nodes,
+            stockfish_threads=stockfish_threads,
+            stockfish_hash_mb=stockfish_hash_mb,
+            agent_color=agent_color,
         ),
         'random_legal': evaluate(
             model,
@@ -344,6 +485,17 @@ def evaluate_suite(
             action_mode=action_mode,
             promotion_mode=promotion_mode,
             starting_preset=starting_preset,
+            opponent_policy=opponent_policy,
+            opponent_model_path=opponent_model_path,
+            opponent_deterministic=opponent_deterministic,
+            stockfish_path=stockfish_path,
+            stockfish_skill_level=stockfish_skill_level,
+            stockfish_time_ms=stockfish_time_ms,
+            stockfish_depth=stockfish_depth,
+            stockfish_nodes=stockfish_nodes,
+            stockfish_threads=stockfish_threads,
+            stockfish_hash_mb=stockfish_hash_mb,
+            agent_color=agent_color,
         ),
     }
     baseline_wins = evaluation['random_legal']['episodes']['win']
@@ -379,6 +531,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--n-steps', type=int, default=256)
     parser.add_argument('--batch-size', type=int, default=512)
     parser.add_argument('--n-epochs', type=int, default=4)
+    parser.add_argument(
+        '--policy-architecture',
+        choices=('small-mlp', 'large-mlp', 'board-cnn'),
+        default='small-mlp',
+        help='Policy architecture; changing it requires a fresh model',
+    )
     parser.add_argument(
         '--num-envs',
         type=int,
@@ -420,7 +578,10 @@ def build_parser() -> argparse.ArgumentParser:
         '--action-mode',
         choices=('full', 'from-to'),
         default='full',
-        help='Action head: full 20,480 actions or queen-promoted 4,096 actions',
+        help=(
+            'Action head: full 20,480 actions or '
+            'queen-promoted 4,096 actions'
+        ),
     )
     parser.add_argument(
         '--replay-probability',
@@ -434,6 +595,35 @@ def build_parser() -> argparse.ArgumentParser:
         default='all',
         help='Promotion complexity allowed in the curriculum stage',
     )
+    parser.add_argument(
+        '--opponent-policy',
+        choices=('random', 'self', 'stockfish'),
+        default='random',
+        help='Random, frozen self-play, or Stockfish opponent',
+    )
+    parser.add_argument(
+        '--agent-color',
+        choices=('white', 'black', 'alternating'),
+        default='white',
+        help='Side learned in each episode',
+    )
+    parser.add_argument(
+        '--opponent-model',
+        type=Path,
+        help='Frozen self-play checkpoint; defaults to the resumed model',
+    )
+    parser.add_argument(
+        '--opponent-stochastic',
+        action='store_true',
+        help='Sample actions from the frozen self-play opponent',
+    )
+    parser.add_argument('--stockfish-path', type=Path)
+    parser.add_argument('--stockfish-skill-level', type=int, default=5)
+    parser.add_argument('--stockfish-time-ms', type=int, default=25)
+    parser.add_argument('--stockfish-depth', type=int, default=0)
+    parser.add_argument('--stockfish-nodes', type=int, default=0)
+    parser.add_argument('--stockfish-threads', type=int, default=1)
+    parser.add_argument('--stockfish-hash-mb', type=int, default=64)
     parser.add_argument(
         '--eval-episodes',
         type=int,
@@ -559,13 +749,75 @@ def configure_training_updates(model: Any, args: argparse.Namespace) -> None:
         model.n_envs = model.env.num_envs
 
 
+def loaded_policy_architecture(model: Any) -> str:
+    if isinstance(model.policy.features_extractor, ChessBoardExtractor):
+        return 'board-cnn'
+    net_arch = model.policy_kwargs.get('net_arch', [64, 64])
+    if net_arch == [256, 256, 256]:
+        return 'large-mlp'
+    return 'small-mlp'
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.eval_only and not args.resume:
         raise ValueError('--eval-only requires --resume')
     if args.torch_threads < 1:
         raise ValueError('torch_threads must be at least 1')
+    if args.opponent_policy == 'self' and args.mode != 'masked':
+        raise ValueError(
+            'self-play is currently supported only in masked mode'
+        )
+    if args.opponent_policy == 'stockfish':
+        if args.stockfish_path is None:
+            raise ValueError('--stockfish-path is required for Stockfish')
+        if not args.stockfish_path.exists():
+            raise FileNotFoundError(
+                'Stockfish executable not found: {}'.format(
+                    args.stockfish_path
+                )
+            )
+    elif args.stockfish_path is not None:
+        raise ValueError(
+            '--stockfish-path requires --opponent-policy stockfish; '
+            'current opponent is {}'.format(args.opponent_policy)
+        )
+    if (
+        args.opponent_policy != 'stockfish'
+        and (
+            args.stockfish_skill_level != 5
+            or args.stockfish_time_ms != 25
+            or args.stockfish_depth != 0
+            or args.stockfish_nodes != 0
+            or args.stockfish_threads != 1
+            or args.stockfish_hash_mb != 64
+        )
+    ):
+        raise ValueError(
+            'Stockfish search options require --opponent-policy stockfish'
+        )
     torch.set_num_threads(args.torch_threads)
+    resumed_model = None
+    if args.resume:
+        resumed_model = resolve_model_path(
+            args.resume,
+            args.output_root,
+            args.mode,
+        )
+    opponent_model = args.opponent_model
+    if args.opponent_policy == 'self' and opponent_model is None:
+        if resumed_model is None:
+            raise ValueError(
+                'self-play requires --resume or --opponent-model'
+            )
+        opponent_model = resumed_model
+    elif opponent_model is not None:
+        opponent_model = resolve_model_path(
+            opponent_model,
+            args.output_root,
+            args.mode,
+        )
+
     effective_num_envs = 1 if args.eval_only else args.num_envs
     environment = create_vector_environment(
         num_envs=effective_num_envs,
@@ -579,16 +831,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         starting_preset=args.starting_preset,
         replay_preset=args.replay_preset,
         replay_probability=args.replay_probability,
+        opponent_policy=args.opponent_policy,
+        opponent_model_path=(
+            str(opponent_model) if opponent_model is not None else None
+        ),
+        opponent_deterministic=not args.opponent_stochastic,
+        stockfish_path=(
+            str(args.stockfish_path) if args.stockfish_path else None
+        ),
+        stockfish_skill_level=args.stockfish_skill_level,
+        stockfish_time_ms=args.stockfish_time_ms,
+        stockfish_depth=args.stockfish_depth,
+        stockfish_nodes=args.stockfish_nodes,
+        stockfish_threads=args.stockfish_threads,
+        stockfish_hash_mb=args.stockfish_hash_mb,
+        agent_color=args.agent_color,
     )
     algorithm = MaskablePPO if args.mode == 'masked' else PPO
     resumed_from: Optional[Union[str, Path]] = None
     if args.resume:
-        resumed_model = resolve_model_path(
-            args.resume,
-            args.output_root,
-            args.mode,
-        )
+        assert resumed_model is not None
         model = algorithm.load(resumed_model, env=None, device=args.device)
+        actual_architecture = loaded_policy_architecture(model)
+        if args.policy_architecture != actual_architecture:
+            environment.close()
+            raise ValueError(
+                'checkpoint architecture is {}; pass '
+                '--policy-architecture {} when resuming'.format(
+                    actual_architecture,
+                    actual_architecture,
+                )
+            )
         expected_actions = environment.action_space.n
         if model.action_space.n != expected_actions:
             environment.close()
@@ -610,7 +883,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             batch_size=args.batch_size,
             seed=args.seed,
             device=args.device,
-            policy_kwargs={'net_arch': [64, 64]},
+            policy_kwargs=policy_kwargs(args.policy_architecture),
             verbose=1,
         )
 
@@ -640,6 +913,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         action_mode=args.action_mode,
         promotion_mode=args.promotion_mode,
         starting_preset=args.starting_preset,
+        opponent_policy=args.opponent_policy,
+        opponent_model_path=(
+            str(opponent_model) if opponent_model is not None else None
+        ),
+        opponent_deterministic=not args.opponent_stochastic,
+        stockfish_path=(
+            str(args.stockfish_path) if args.stockfish_path else None
+        ),
+        stockfish_skill_level=args.stockfish_skill_level,
+        stockfish_time_ms=args.stockfish_time_ms,
+        stockfish_depth=args.stockfish_depth,
+        stockfish_nodes=args.stockfish_nodes,
+        stockfish_threads=args.stockfish_threads,
+        stockfish_hash_mb=args.stockfish_hash_mb,
+        agent_color=args.agent_color,
     )
     summary = {
         'algorithm': algorithm.__name__,
@@ -650,6 +938,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         'streak_reward': args.streak_reward,
         'action_mode': args.action_mode,
         'promotion_mode': args.promotion_mode,
+        'opponent_policy': args.opponent_policy,
+        'opponent_effective': (
+            'stockfish skill={} time_ms={} depth={} nodes={}'.format(
+                args.stockfish_skill_level,
+                args.stockfish_time_ms,
+                args.stockfish_depth,
+                args.stockfish_nodes,
+            )
+            if args.opponent_policy == 'stockfish'
+            else args.opponent_policy
+        ),
+        'opponent_model': str(opponent_model) if opponent_model else None,
+        'opponent_deterministic': not args.opponent_stochastic,
+        'stockfish_path': (
+            str(args.stockfish_path) if args.stockfish_path else None
+        ),
+        'stockfish_skill_level': args.stockfish_skill_level,
+        'stockfish_time_ms': args.stockfish_time_ms,
+        'stockfish_depth': args.stockfish_depth,
+        'stockfish_nodes': args.stockfish_nodes,
+        'stockfish_threads': args.stockfish_threads,
+        'stockfish_hash_mb': args.stockfish_hash_mb,
+        'agent_color': args.agent_color,
         'timesteps': 0 if args.eval_only else args.timesteps,
         'num_envs': effective_num_envs,
         'rollout_steps_per_update': (
@@ -657,6 +968,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ),
         'batch_size': args.batch_size,
         'n_epochs': args.n_epochs,
+        'policy_architecture': args.policy_architecture,
         'torch_threads': args.torch_threads,
         'device': args.device,
         'seed': args.seed,

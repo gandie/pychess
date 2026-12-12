@@ -55,6 +55,47 @@ budget; it does not establish that PPO cannot learn chess.
    before PPO to test whether the representation can encode legality.
 4. Compare masked and unmasked action modes under otherwise identical settings.
 
+## Model architecture and opponent strength
+
+The observed memorized opening trajectories suggest that adding more random
+games is not sufficient. The next controlled architecture comparison is:
+
+- original small flattened MLP (`64, 64`);
+- enlarged flattened MLP (`256, 256, 256`);
+- residual board CNN over the 19 spatial board planes.
+
+The CNN is a hypothesis about representation, not an assumed performance
+guarantee. Its main question is whether explicit local board geometry improves
+continuation beyond memorized opening action sequences.
+
+After random-opponent and frozen-self-play stages, use Stockfish as a
+progressively stronger opponent. Start at low skill and short search time, and
+raise strength only when a fixed evaluation protocol improves. Stockfish
+settings and executable path are recorded with each run, so generations remain
+reproducible.
+
+The intended opponent curriculum is:
+
+1. random legal moves;
+2. frozen self-play, alternating White and Black;
+3. Stockfish skill 0 at roughly 10 ms;
+4. Stockfish skill 2 at roughly 25 ms;
+5. continue increasing skill/time only after the learner beats or sustains
+   results at the current level.
+
+## Frozen-opponent self-play
+
+After a masked model reliably defeats the random opponent, training can move to
+generational self-play. The learner alternates between White and Black from the
+latest checkpoint while an independent frozen copy of the same checkpoint
+plays the other side. A subsequent run advances the learner and refreshes the
+frozen opponent from the new `latest` checkpoint.
+
+This deliberately avoids updating both players inside one rollout. It is more
+stable for PPO and makes the opponent used by each experiment reproducible.
+Per-color game counts verify that the learner receives defensive Black
+positions as well as attacking White positions.
+
 ### Reproduction command
 
 ```powershell

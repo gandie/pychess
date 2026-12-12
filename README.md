@@ -105,10 +105,27 @@ python -m pychess.learning.train --mode unmasked --output-root models/curriculum
 python -m pychess.learning.train --mode unmasked --output-root models/curriculum `
   --resume latest --starting-preset full --max-episode-steps 200 `
   --legal-move-reward 0 --timesteps 1000000
+
+# 6. Frozen-self-play generation for a masked model.
+python -m pychess.learning.train --mode masked --action-mode from-to `
+  --output-root models\masked-from-to --resume latest `
+  --opponent-policy self --starting-preset full `
+  --agent-color alternating `
+  --max-episode-steps 200 --reward-mode outcome `
+  --timesteps 1000000 --n-epochs 2
 ```
 
-`--starting-preset` selects a small reproducible set of positions with white to
-move. Metrics include mean and maximum longest-legal-action streaks, which
+Self-play uses a frozen copy of the resumed checkpoint as the opponent.
+With `--agent-color alternating`, each episode trains White or Black while the
+opponent remains fixed for the entire run. Run the
+same command again with `--resume latest` to create the next generation.
+`--opponent-stochastic` samples Black's policy; deterministic play is the
+default. To use a different snapshot, add `--opponent-model <path>`.
+
+`--starting-preset` selects a small reproducible set of positions whose FEN
+side to move is reconciled with the selected agent color by letting the
+opponent make the opening move when necessary. Metrics include per-color game
+counts plus mean and maximum longest-legal-action streaks, which
 measure consecutive legal play better than aggregate legality alone.
 `--promotion-mode` progressively permits no promotions, queen promotion only,
 or every legal promotion. The network's action head remains unchanged so saved
@@ -155,6 +172,85 @@ python -m pychess.learning.train `
 Action-mode checkpoints are intentionally incompatible with the legacy
 20,480-action checkpoints. Use a separate output root and do not omit
 `--action-mode from-to` when resuming.
+
+## Policy architectures
+
+`--policy-architecture` selects one of:
+
+- `small-mlp`: the original two-layer 64-unit flattened-board baseline;
+- `large-mlp`: a larger 256/256/256 flattened-board network;
+- `board-cnn`: a 3-block residual CNN operating on the 19 board planes,
+  followed by 256- and 128-unit policy/value heads.
+
+Architecture changes require a fresh model. Pass the same architecture flag
+when resuming; the loader rejects a mismatch. A recommended board-CNN control
+run against the random opponent is:
+
+```powershell
+python -m pychess.learning.train `
+  --mode masked `
+  --action-mode from-to `
+  --policy-architecture board-cnn `
+  --output-root models\board-cnn `
+  --opponent-policy random `
+  --agent-color alternating `
+  --starting-preset full `
+  --max-episode-steps 200 `
+  --reward-mode outcome `
+  --timesteps 5000000 `
+  --num-envs 16 `
+  --torch-threads 8 `
+  --batch-size 512 `
+  --n-epochs 2
+```
+
+For an otherwise comparable capacity-only comparison, replace `board-cnn`
+with `large-mlp` and choose another output root.
+
+## Stockfish curriculum
+
+Stockfish is a later-stage opponent after random/self-play. Install or build a
+Stockfish UCI executable locally, then point `--stockfish-path` to it. Skill
+level, search time, depth, nodes, engine threads, and hash size are recorded in
+each run.
+
+Begin with a weak, low-latency opponent:
+
+```powershell
+python -m pychess.learning.train `
+  --mode masked `
+  --action-mode from-to `
+  --policy-architecture board-cnn `
+  --output-root models\board-cnn-stockfish `
+  --resume <base-model-path-or-directory> `
+  --opponent-policy stockfish `
+  --stockfish-path "C:\engines\stockfish\stockfish.exe" `
+  --stockfish-skill-level 0 `
+  --stockfish-time-ms 10 `
+  --stockfish-threads 1 `
+  --stockfish-hash-mb 64 `
+  --agent-color alternating `
+  --starting-preset full `
+  --max-episode-steps 200 `
+  --reward-mode outcome `
+  --timesteps 1000000 `
+  --num-envs 4 `
+  --batch-size 256 `
+  --n-epochs 2
+```
+
+Advance only after evaluation shows sustained improvement. Example progression:
+
+```powershell
+--stockfish-skill-level 2  --stockfish-time-ms 25
+--stockfish-skill-level 5  --stockfish-time-ms 50
+--stockfish-skill-level 8  --stockfish-time-ms 100
+```
+
+Resume with the same `--policy-architecture` and `--action-mode`. Use 2-4
+workers initially because each worker starts its own Stockfish process. Set
+`--stockfish-time-ms 0` when using `--stockfish-depth` or
+`--stockfish-nodes` as the primary search limit.
 
 The `masked` mode uses `MaskablePPO`, which can only select legal moves. The
 `unmasked` mode uses ordinary `PPO` and exposes the full 20,480-action space;

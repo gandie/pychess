@@ -2,8 +2,11 @@ import unittest
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 import chess
+import gymnasium as gym
+import torch
 
 from pychess.learning.chess_env import (
     ACTION_COUNT,
@@ -90,6 +93,100 @@ class TestChessLearningEnv(unittest.TestCase):
         self.assertEqual(1, info['agent_moves'])
         self.assertEqual(2, info['ply_count'])
         self.assertTrue(env.board.turn == chess.WHITE)
+
+    def test_self_play_uses_frozen_opponent_policy(self):
+        class LegalOpponent:
+            @staticmethod
+            def predict(observation, deterministic, action_masks):
+                return int(action_masks.argmax()), None
+
+        env = ChessLearningEnv(
+            opponent_policy='self',
+            opponent_model_path='snapshot.zip',
+            action_mode='from-to',
+        )
+        env._opponent_model = LegalOpponent()
+        env.reset(seed=7)
+
+        _, _, _, _, info = env.step(
+            move_to_action(
+                chess.Move.from_uci('e2e4'),
+                action_mode='from-to',
+            )
+        )
+
+        self.assertEqual(2, info['ply_count'])
+        self.assertTrue(env.board.turn == chess.WHITE)
+        self.assertTrue(info['legal_action'])
+
+    def test_stockfish_opponent_move_and_cleanup(self):
+        class FakeEngine:
+            def __init__(self):
+                self.quit_called = False
+
+            def play(self, board, limit):
+                self.limit = limit
+                return SimpleNamespace(
+                    move=next(iter(board.legal_moves))
+                )
+
+            def quit(self):
+                self.quit_called = True
+
+        engine = FakeEngine()
+        env = ChessLearningEnv(
+            opponent_policy='stockfish',
+            stockfish_path='stockfish.exe',
+        )
+        env._stockfish_engine = engine
+        env.reset(seed=7)
+
+        env.step(move_to_action(chess.Move.from_uci('e2e4')))
+        env.close()
+
+        self.assertTrue(engine.quit_called)
+        self.assertEqual(2, len(env.board.move_stack))
+
+    def test_board_cnn_feature_shape(self):
+        from pychess.learning.architecture import ChessBoardExtractor
+
+        space = gym.spaces.Box(
+            low=0.0,
+            high=1.0,
+            shape=(8, 8, 19),
+            dtype='float32',
+        )
+        extractor = ChessBoardExtractor(space)
+        output = extractor(torch.zeros((2, 8, 8, 19)))
+
+        self.assertEqual((2, 256), tuple(output.shape))
+
+    def test_black_agent_starts_after_opponent_move(self):
+        env = ChessLearningEnv(agent_color='black')
+        _, info = env.reset(seed=7)
+
+        self.assertEqual('black', info['agent_color'])
+        self.assertFalse(env.board.turn)
+        self.assertEqual(1, len(env.board.move_stack))
+
+    def test_alternating_color_is_reproducible(self):
+        first = ChessLearningEnv(agent_color='alternating')
+        second = ChessLearningEnv(agent_color='alternating')
+
+        _, first_info = first.reset(seed=11)
+        _, second_info = second.reset(seed=11)
+
+        self.assertEqual(first_info['agent_color'], second_info['agent_color'])
+        self.assertEqual(first.board.fen(), second.board.fen())
+
+    def test_black_material_reward_uses_agent_perspective(self):
+        env = ChessLearningEnv(
+            agent_color='black',
+            reward_mode='material',
+        )
+        env.reset(seed=3)
+
+        self.assertEqual(0, env._material_balance())
 
     def test_unmasked_illegal_action_does_not_change_position(self):
         env = ChessLearningEnv(
@@ -212,6 +309,21 @@ class TestChessLearningEnv(unittest.TestCase):
 
         _, reward, terminated, _, info = env.step(
             move_to_action(chess.Move.from_uci('f7g7'))
+        )
+
+        self.assertTrue(terminated)
+        self.assertEqual(1.0, reward)
+        self.assertEqual('win', info['episode_outcome'])
+
+    def test_black_checkmate_is_agent_win(self):
+        env = ChessLearningEnv(
+            agent_color='black',
+            starting_fen='8/8/8/8/8/6k1/5q2/7K b - - 0 1',
+        )
+        env.reset()
+
+        _, reward, terminated, _, info = env.step(
+            move_to_action(chess.Move.from_uci('f2h2'))
         )
 
         self.assertTrue(terminated)
